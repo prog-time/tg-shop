@@ -23,7 +23,7 @@ func testConfig() *config.Config {
 }
 
 func TestHealthzStillReturns200(t *testing.T) {
-	r := newRouter(logging.New("error"), nil, testConfig(), nil)
+	r := newRouter(logging.New("error"), nil, testConfig(), nil, nil)
 
 	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
 	rec := httptest.NewRecorder()
@@ -35,9 +35,11 @@ func TestHealthzStillReturns200(t *testing.T) {
 }
 
 func TestUnimplementedContractRouteReturns501Envelope(t *testing.T) {
-	r := newRouter(logging.New("error"), nil, testConfig(), nil)
+	r := newRouter(logging.New("error"), nil, testConfig(), nil, nil)
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/products", nil)
+	// /api/v1/products is now implemented (internal/catalog, issue #6) — use
+	// a still-unimplemented route (cart) so this stays a genuine 501 check.
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/cart", nil)
 	req.Header.Set(httpx.RequestIDHeader, "test-request-id")
 	rec := httptest.NewRecorder()
 	r.ServeHTTP(rec, req)
@@ -67,7 +69,7 @@ func TestUnimplementedContractRouteReturns501Envelope(t *testing.T) {
 }
 
 func TestUnimplementedContractRoute_AnyMethodAndDeepPath(t *testing.T) {
-	r := newRouter(logging.New("error"), nil, testConfig(), nil)
+	r := newRouter(logging.New("error"), nil, testConfig(), nil, nil)
 
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/admin/products/123/some/unknown/nesting", nil)
 	rec := httptest.NewRecorder()
