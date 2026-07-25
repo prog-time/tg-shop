@@ -75,3 +75,43 @@ func TestRequireAuth(t *testing.T) {
 		})
 	}
 }
+
+// TestRequireMedia covers the gate that keeps api from starting without
+// enough S3/MinIO configuration for the Media Module to function at all —
+// same "fail fast" reasoning as TestRequireAuth above.
+func TestRequireMedia(t *testing.T) {
+	complete := Config{
+		S3Endpoint: "http://storage:9000", S3PublicURL: "http://media.example.com",
+		S3Bucket: "tgshop-media", S3AccessKey: "key", S3SecretKey: "secret",
+	}
+
+	if err := complete.RequireMedia(); err != nil {
+		t.Fatalf("RequireMedia (complete config): %v", err)
+	}
+
+	tests := []struct {
+		name    string
+		mutate  func(c *Config)
+		wantErr string
+	}{
+		{"missing endpoint", func(c *Config) { c.S3Endpoint = "" }, "S3_ENDPOINT"},
+		{"missing public url", func(c *Config) { c.S3PublicURL = "" }, "S3_PUBLIC_URL"},
+		{"missing bucket", func(c *Config) { c.S3Bucket = "" }, "S3_BUCKET"},
+		{"missing access key", func(c *Config) { c.S3AccessKey = "" }, "S3_ACCESS_KEY"},
+		{"missing secret key", func(c *Config) { c.S3SecretKey = "" }, "S3_SECRET_KEY"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := complete
+			tt.mutate(&c)
+			err := c.RequireMedia()
+			if err == nil {
+				t.Fatalf("RequireMedia: expected an error mentioning %q, got nil", tt.wantErr)
+			}
+			if !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("RequireMedia error = %q, want it to mention %q", err, tt.wantErr)
+			}
+		})
+	}
+}

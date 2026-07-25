@@ -93,6 +93,39 @@ func (c *Config) RequireAuth() error {
 	return nil
 }
 
+// RequireMedia validates the fields the Media Module needs to talk to
+// S3/MinIO at all: S3_ENDPOINT (server-side operations), S3_PUBLIC_URL
+// (presigned URLs signed for the browser), S3_BUCKET, S3_ACCESS_KEY and
+// S3_SECRET_KEY. None has a safe default — starting api with any of them
+// empty would mean either presigned uploads fail on every request (missing
+// endpoint/bucket/creds) or, worse, succeed while signing against an empty
+// host that silently resolves to something unintended. Mirrors
+// RequireAuth's "fail fast rather than degrade silently" reasoning: api
+// refuses to start rather than accept media/presigned-upload requests it
+// cannot actually fulfill.
+func (c *Config) RequireMedia() error {
+	var missing []string
+	if c.S3Endpoint == "" {
+		missing = append(missing, "S3_ENDPOINT")
+	}
+	if c.S3PublicURL == "" {
+		missing = append(missing, "S3_PUBLIC_URL")
+	}
+	if c.S3Bucket == "" {
+		missing = append(missing, "S3_BUCKET")
+	}
+	if c.S3AccessKey == "" {
+		missing = append(missing, "S3_ACCESS_KEY")
+	}
+	if c.S3SecretKey == "" {
+		missing = append(missing, "S3_SECRET_KEY")
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("missing required S3/MinIO configuration: %s", strings.Join(missing, ", "))
+	}
+	return nil
+}
+
 // minJWTSecretLength matches the guidance already printed next to
 // JWT_SECRET in `.env.example` ("минимум 32 случайных байта") — until now
 // nothing enforced it.
