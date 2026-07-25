@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -14,11 +15,13 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/prog-time/tg-shop/backend/internal/auth"
+	"github.com/prog-time/tg-shop/backend/internal/cart"
 	"github.com/prog-time/tg-shop/backend/internal/catalog"
 	"github.com/prog-time/tg-shop/backend/internal/config"
 	"github.com/prog-time/tg-shop/backend/internal/content"
 	"github.com/prog-time/tg-shop/backend/internal/httpx"
 	"github.com/prog-time/tg-shop/backend/internal/logging"
+	"github.com/prog-time/tg-shop/backend/internal/media"
 	"github.com/prog-time/tg-shop/backend/internal/postgres"
 	redisx "github.com/prog-time/tg-shop/backend/internal/redis"
 	"github.com/prog-time/tg-shop/backend/migrations"
@@ -44,6 +47,9 @@ func run() error {
 	if err := cfg.RequireAuth(); err != nil {
 		return err
 	}
+	if err := cfg.RequireMedia(); err != nil {
+		return err
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -66,26 +72,55 @@ func run() error {
 	}
 	defer func() { _ = rdb.Close() }()
 
+	// One S3Config, two clients: NewPublicClient signs against S3_PUBLIC_URL
+	// (browser-facing presigned uploads), NewInternalClient talks to
+	// S3_ENDPOINT (server-side StatObject in ConfirmMedia) — see
+	// docs/architecture.md's presigned-URL rule and internal/media/s3.go's
+	// doc comments for why the two must never be swapped.
+	s3Cfg := media.S3Config{
+		PublicEndpoint:   cfg.S3PublicURL,
+		InternalEndpoint: cfg.S3Endpoint,
+		Region:           cfg.S3Region,
+		AccessKey:        cfg.S3AccessKey,
+		SecretKey:        cfg.S3SecretKey,
+		UsePathStyle:     cfg.S3UsePathStyle,
+	}
+	publicS3, err := media.NewPublicClient(s3Cfg)
+	if err != nil {
+		return fmt.Errorf("build public S3 client: %w", err)
+	}
+	internalS3, err := media.NewInternalClient(s3Cfg)
+	if err != nil {
+		return fmt.Errorf("build internal S3 client: %w", err)
+	}
+
 	r := newRouter(log, map[string]httpx.Checker{
 		"postgres": func(ctx context.Context) error { return pool.Ping(ctx) },
 		"redis":    func(ctx context.Context) error { return rdb.Ping(ctx).Err() },
-	}, cfg, pool, rdb)
+	}, cfg, pool, rdb, publicS3, internalS3)
 
 	return httpx.Run(ctx, log, config.EnvOr("API_ADDR", ":8080"), r)
 }
 
 // newRouter builds the full HTTP router: liveness/readiness/metrics (as
 // before) plus the contract surface mounted under /api/v1. cfg supplies the
-// Auth Module's secrets (BOT_TOKEN, JWT_SECRET) and the Catalog/Content
-// Modules' public media base URL (S3_PUBLIC_URL); pool backs internal/auth,
-// internal/catalog and internal/content's Repos; rdb backs
-// internal/catalog and internal/content's read-through cache (Redis is
-// cache-only, see docs/architecture.md — a nil rdb, as in tests that don't
-// exercise caching, simply disables it, never source-of-truth reads). pool
-// and rdb may be nil in tests that only exercise routes without a domain
-// handler behind them (e.g. /healthz, the 501 catch-all) — NewRepo wraps a
-// nil pool lazily and nothing in those tests calls a Repo method.
-func newRouter(log *slog.Logger, ready map[string]httpx.Checker, cfg *config.Config, pool *pgxpool.Pool, rdb *redis.Client) *chi.Mux {
+// Auth Module's secrets (BOT_TOKEN, JWT_SECRET) and every module's public
+// media base URL (S3_PUBLIC_URL); pool backs internal/auth,
+// internal/catalog, internal/content, internal/cart and internal/media's
+// Repos; rdb backs internal/catalog and internal/content's read-through
+// cache (Redis is cache-only there, see docs/architecture.md — a nil rdb,
+// as in tests that don't exercise caching, simply disables it, never
+// source-of-truth reads) AND, distinctly, internal/cart's sole system of
+// record for cart state and internal/media's issued-upload tracking
+// (neither has a "disabled" mode — cart/media route tests that need a real
+// Redis use a fresh miniredis-backed client in their own package, not this
+// router). publicS3/internalS3 back internal/media's presign/verify calls —
+// see cmd/api's run() for why there are two distinct S3 clients. pool, rdb,
+// publicS3 and internalS3 may be nil in tests that only exercise routes
+// without a domain handler behind them (e.g. /healthz, the 501 catch-all) —
+// NewRepo wraps a nil pool lazily and nothing in those tests calls a Repo or
+// S3 method.
+func newRouter(log *slog.Logger, ready map[string]httpx.Checker, cfg *config.Config, pool *pgxpool.Pool, rdb *redis.Client, publicS3 media.Presigner, internalS3 media.StatObjecter) *chi.Mux {
 	r := httpx.BaseRouter(ready)
 
 	api := chi.NewRouter()
@@ -120,16 +155,40 @@ func newRouter(log *slog.Logger, ready map[string]httpx.Checker, cfg *config.Con
 	}
 	contentHandlers.Mount(api, cfg.BotToken)
 
+	cartHandlers := &cart.Handlers{
+		Service: &cart.Service{
+			Redis:              rdb,
+			Products:           cart.NewRepo(pool),
+			PublicMediaBaseURL: cfg.S3PublicURL,
+		},
+		Log: log,
+	}
+	cartHandlers.Mount(api, cfg.BotToken)
+
+	mediaHandlers := &media.Handlers{
+		Service: &media.Service{
+			Repo:          media.NewRepo(pool),
+			PublicS3:      publicS3,
+			InternalS3:    internalS3,
+			Bucket:        cfg.S3Bucket,
+			PublicBaseURL: cfg.S3PublicURL,
+			Pending:       rdb,
+		},
+		Log: log,
+	}
+	mediaHandlers.Mount(api, []byte(cfg.JWTSecret), authRepo)
+
 	// Every other domain handler is still unimplemented (see
 	// docs/api/openapi.yaml, 49 paths / 79 ops). Domain routers implement
 	// openapi.StrictServerInterface (internal/openapi/openapi.gen.go,
 	// generated via `go generate ./...` per ADR-005) and mount their routes
 	// here, incrementally replacing this catch-all as each domain slice
-	// lands (issue #7+). Storefront routes apply auth.RequireInitData,
+	// lands (issue #8+). Storefront routes apply auth.RequireInitData,
 	// admin routes apply auth.RequireAdminJWT (internal/auth), matching the
 	// `initData`/`adminJWT` security schemes in docs/api/openapi.yaml — the
-	// auth module (issue #5) and the catalog/content read modules (issue #6)
-	// are the first slices wired for real.
+	// auth module (issue #5), the catalog/content read modules (issue #6),
+	// and the cart/media modules (issue #7) are the slices wired for real so
+	// far.
 	api.HandleFunc("/*", httpx.NotImplemented)
 	api.NotFound(httpx.NotImplemented)
 	api.MethodNotAllowed(httpx.NotImplemented)
