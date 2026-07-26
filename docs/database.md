@@ -8,6 +8,7 @@
 > - поле не удаляется, а помечается устаревшим (`is_deprecated`);
 > - `order_items` / `orders` хранят снимок позиции, доставки и оплаты;
 > - `outbox` пишется в транзакции доменной операции, публикуется релеем;
+> - `notification_dispatches` — маркер идемпотентности потребителя (`outbox_id` как PK): повторная доставка из RabbitMQ не шлёт покупателю второе сообщение;
 > - `admin_refresh_tokens` хранит хэш refresh-токена персонала (не сам токен) и отзывается (`revoked_at`), а не удаляется — серверная сессия админки, которой нет у стейтлес-`initData` витрины.
 
 ```mermaid
@@ -212,6 +213,14 @@ erDiagram
         timestamptz published_at "NULL = не опубликовано; растущий возраст = алерт"
     }
 
+    %% Идемпотентность потребителя очереди: строка = «по этому событию
+    %% покупателю уже отправлено сообщение». Пишется ТОЛЬКО после успешного
+    %% ответа Telegram (проверить -> отправить -> пометить).
+    notification_dispatches {
+        bigint      outbox_id PK "он же FK на outbox, ON DELETE CASCADE"
+        timestamptz dispatched_at
+    }
+
     %% --- Связи ----------------------------------------------------------
     categories        ||--o{ categories         : "родитель"
     categories        ||--o{ field_definitions  : "поля категории"
@@ -232,4 +241,5 @@ erDiagram
     payment_methods   |o--o{ orders             : "способ оплаты"
     roles             ||--o{ admin_users        : "роль"
     admin_users       ||--o{ admin_refresh_tokens : "сессии"
+    outbox            ||--o| notification_dispatches : "уведомление отправлено"
 ```
