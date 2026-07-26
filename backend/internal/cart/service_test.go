@@ -278,3 +278,41 @@ func TestService_Mutation_RefreshesTTL_ReadDoesNot(t *testing.T) {
 		t.Fatalf("a bare GET must not refresh the TTL: before=%v after=%v", ttlAfterMutation, ttlAfterRead)
 	}
 }
+
+func TestService_RawItems_ReturnsPlainQuantitiesNoRepricing(t *testing.T) {
+	products := newFakeProductStore()
+	products.products[1] = ProductSnapshot{ID: 1, Name: "Shoe", Price: "10.00", Stock: 100, IsActive: true}
+	svc, _ := newTestService(t, products)
+
+	if _, err := svc.AddItem(context.Background(), 42, 1, 3); err != nil {
+		t.Fatalf("AddItem: %v", err)
+	}
+
+	// Deactivate the product after adding it: RawItems must still return the
+	// raw line (unlike buildWire, which would silently exclude it) — checkout
+	// is responsible for its own stock/active validation against the locked
+	// row, not this read.
+	snap := products.products[1]
+	snap.IsActive = false
+	products.products[1] = snap
+
+	items, err := svc.RawItems(context.Background(), 42)
+	if err != nil {
+		t.Fatalf("RawItems: %v", err)
+	}
+	if len(items) != 1 || items[1] != 3 {
+		t.Fatalf("expected {1: 3}, got %+v", items)
+	}
+}
+
+func TestService_RawItems_EmptyCartReturnsEmptyMap(t *testing.T) {
+	svc, _ := newTestService(t, newFakeProductStore())
+
+	items, err := svc.RawItems(context.Background(), 42)
+	if err != nil {
+		t.Fatalf("RawItems: %v", err)
+	}
+	if len(items) != 0 {
+		t.Fatalf("expected an empty map, got %+v", items)
+	}
+}

@@ -253,6 +253,32 @@ func (s *Service) ClearCart(ctx context.Context, customerID int64) error {
 	return nil
 }
 
+// RawItems returns customerID's cart as plain product_id -> quantity lines,
+// with no re-pricing or catalog validation against buildWire's live data
+// (see that method's doc comment). internal/orders' checkout transaction
+// needs exactly this raw shape to run its own stock-locked pricing inside a
+// single Postgres transaction — not cart's read-time re-priced openapi.Cart
+// DTO, which is re-derived from live catalog data on every read and would
+// tangle checkout's own pricing with cart's independent caching concern.
+// This is the one place Redis's cart key format is decoded (see record's own
+// doc comment), so callers reach this method rather than re-implementing
+// cart's key parsing.
+func (s *Service) RawItems(ctx context.Context, customerID int64) (map[int64]int, error) {
+	rec, err := s.loadRecord(ctx, customerID)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[int64]int, len(rec.Items))
+	for key, qty := range rec.Items {
+		id, err := strconv.ParseInt(key, 10, 64)
+		if err != nil {
+			continue // defensive: a corrupt key can't arise from this package's own writes.
+		}
+		out[id] = qty
+	}
+	return out, nil
+}
+
 // snapshot fetches a single product's live catalog data, translating both
 // "not found" and "inactive" into the uniform ErrProductNotFound — see that
 // error's doc comment for why the two are never distinguished.
