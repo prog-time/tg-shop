@@ -37,11 +37,12 @@ func TestHealthzStillReturns200(t *testing.T) {
 func TestUnimplementedContractRouteReturns501Envelope(t *testing.T) {
 	r := newRouter(logging.New("error"), nil, testConfig(), nil, nil, nil, nil)
 
-	// /api/v1/products, /api/v1/cart and /api/v1/media are now implemented
-	// (internal/catalog issue #6, internal/cart+internal/media issue #7) —
-	// use a still-unimplemented route (orders) so this stays a genuine 501
-	// check.
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/orders", nil)
+	// /api/v1/products, /api/v1/cart, /api/v1/media, /api/v1/orders and
+	// /api/v1/delivery-methods are now implemented (internal/catalog issue
+	// #6, internal/cart+internal/media issue #7, internal/orders+
+	// internal/delivery issue #8) — use a still-unimplemented route (the
+	// payment tag, issue #9, not started) so this stays a genuine 501 check.
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/orders/1/payments", nil)
 	req.Header.Set(httpx.RequestIDHeader, "test-request-id")
 	rec := httptest.NewRecorder()
 	r.ServeHTTP(rec, req)

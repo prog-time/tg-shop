@@ -1,0 +1,75 @@
+# Правила алертинга Grafana, разворачиваемые вместе со стеком.
+#
+# Почему здесь, а не в Alertmanager: docs/architecture.md, Observability —
+# «Алерты настраиваются во встроенном алертинге Grafana; отдельный
+# Alertmanager не используется».
+#
+# Каталог provisioning/ монтируется в контейнер grafana целиком
+# (docker-compose.yml), поэтому файл подхватывается на старте без ручных
+# действий в UI. Правила, заведённые провижнингом, в UI доступны только на
+# чтение — редактируются они здесь, в репозитории.
+apiVersion: 1
+
+groups:
+  - orgId: 1
+    name: queues
+    folder: tg-shop
+    # Раз в минуту: DLQ — не та вещь, где важны секунды, а лишний скрейп-шум
+    # на маленьком стенде ни к чему.
+    interval: 1m
+    rules:
+      # Обязательный алерт из docs/architecture.md: «Алерты обязательны на:
+      # непустую DLQ ... — это два места, где данные молча расходятся с
+      # реальностью». Плюс критерий приёмки issue #8: «Given исчерпание
+      # попыток, when задача падает, then она уходит в DLQ и по ней
+      # срабатывает алерт».
+      - uid: notifications-dlq-nonempty
+        title: Непустая DLQ уведомлений
+        condition: THRESHOLD
+        # Порог именно > 0, а не «растёт»: попадание в DLQ означает, что
+        # покупатель НЕ получил уведомление по оформленному заказу после
+        # 5 попыток (internal/notifications.MaxAttempts). Одно такое
+        # сообщение уже требует вмешательства — усреднять или ждать
+        # накопления нечего.
+        data:
+          - refId: DEPTH
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: prometheus
+            model:
+              refId: DEPTH
+              # Метрика детального endpoint плагина rabbitmq_prometheus
+              # (job rabbitmq-queues в infra/prometheus/prometheus.yml).
+              expr: max(rabbitmq_detailed_queue_messages{queue="notifications.dlq"})
+              instant: true
+          - refId: THRESHOLD
+            datasourceUid: __expr__
+            model:
+              refId: THRESHOLD
+              type: threshold
+              expression: DEPTH
+              conditions:
+                - evaluator:
+                    type: gt
+                    params: [0]
+        # NoData = сам сбор метрик сломался (mq недоступен, скрейп упал).
+        # Это тоже повод разбудить дежурного: молчащая метрика неотличима от
+        # «всё хорошо», а именно этого раздел Observability и требует избегать.
+        noDataState: Alerting
+        execErrState: Alerting
+        # Без выдержки: сообщение в DLQ никуда не денется само, а
+        # notifications.dlq не имеет ни TTL, ни потребителя.
+        for: 0s
+        labels:
+          severity: critical
+          component: notifications
+        annotations:
+          summary: В notifications.dlq лежат необработанные уведомления
+          description: >-
+            Очередь notifications.dlq непуста: {{ $values.DEPTH }} сообщени(я/й).
+            Значит, событие order.created исчерпало 5 попыток доставки и
+            покупатель не получил подтверждение заказа, либо payload не
+            разобрался и был отправлен в DLQ сразу.
+            Разбор: смотреть логи worker по outbox_id из тела сообщения.
+            Заказ при этом создан и лежит в БД — теряется только уведомление.
